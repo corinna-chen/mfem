@@ -156,6 +156,8 @@ int main(int argc, char *argv[])
     real_t t_tco = 200e-9; //thickness [m]
     real_t t_metal = 10e-6; //thickness [m]
     real_t sigma_tco = 5e5; //conductivity (ITO) [S/m] - research
+
+    
     real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
     // conductivity interpolation exponent, will have to decide.
     // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q

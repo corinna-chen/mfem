@@ -140,9 +140,15 @@ public:
 
 int main(int argc, char *argv[])
 {
+   // 0. Initialize MPI and HYPRE.
+   Mpi::Init();
+   int num_procs = Mpi::WorldSize();
+   int myid = Mpi::WorldRank();
+   Hypre::Init();
+
    // 1. Parse command-line options.
 
-   int ref_levels = 5; //10 for the element size to be 0.1mm  or have wider busbar and ε
+   int ref_levels = 7; //10 for the element size to be 0.1mm  or have wider busbar and ε
    int order = 2;
    real_t alpha = 0.005; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
    real_t growth = 0;
@@ -150,334 +156,364 @@ int main(int argc, char *argv[])
    int max_it = 1e3;
    real_t itol = 1e-6;
    real_t ntol = 1e-4;
-    real_t J_L = 353; //photocurrent density [A/m^2]
-    real_t J_0 = 0.0029; //reverse bias density [A/m^2]
-    real_t V_mp = 0.49; // operating voltage [V] - estimate from jv curve
-    real_t t_tco = 200e-9; //thickness [m]
-    real_t t_metal = 10e-6; //thickness [m]
-    real_t sigma_tco = 5e5; //conductivity (ITO) [S/m] - research
+   real_t J_L = 353; //photocurrent density [A/m^2]
+   real_t J_0 = 0.0029; //reverse bias density [A/m^2]
+   real_t V_mp = 0.49; // operating voltage [V] - estimate from jv curve
+   real_t t_tco = 200e-9; //thickness [m]
+   real_t t_metal = 10e-6; //thickness [m]
+   real_t sigma_tco = 5e5; //conductivity (ITO) [S/m] - research
+   real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
+   // conductivity interpolation exponent, will have to decide.
+   // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
+   real_t p = 2; // shading penalization
+   real_t q = 3; 
+   real_t rho_init = 0.1; //Initial guess for metal density on the grid
+   real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
+   real_t cell_size = 0.156; // side length of a stnd square solar cell [m]
+   real_t busbar_width = 0.001; //busbar length along the left edge of the cell [m]
 
-    
-    real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
-    // conductivity interpolation exponent, will have to decide.
-    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
-    real_t p = 2; // shading penalization
-    real_t q = 3; 
-    real_t rho_init = 0.1; //Initial guess for metal density on the grid
-    real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
-    real_t cell_size = 0.156; // side length of a stnd square solar cell [m]
-    real_t busbar_width = 0.001; //busbar length along the left edge of the cell [m]
-
-    bool glvis_visualization = true;
-    bool paraview_output = false;
+   bool glvis_visualization = true;
+   bool paraview_output = false;
  
-    OptionsParser args(argc, argv);
-    args.AddOption(&ref_levels, "-r", "--refine",
-                    "Number of times to refine the mesh uniformly.");
-    args.AddOption(&order, "-o", "--order",
-                    "Order (degree) of the finite elements.");
-    args.AddOption(&alpha, "-alpha", "--alpha-step-length",
-                    "Step length for gradient descent.");
-    args.AddOption(&growth, "-growth", "--alpha-growth-rate",
-                    "Growth rate of step length for gradient descent.");
-    args.AddOption(&epsilon, "-epsilon", "--epsilon-thickness",
-                    "Length scale for ρ.");
-    args.AddOption(&max_it, "-mi", "--max-it",
-                    "Maximum number of gradient descent iterations.");
-    args.AddOption(&itol, "-itol", "--abs-tol",
-                    "Increment exit tolerance.");
-    args.AddOption(&ntol, "-ntol", "--rel-tol",
-                    "Normalized exit tolerance.");
-    //My args
-    args.AddOption(&p, "-p", "--p",
-                    "Shading penalization p.");
-    args.AddOption(&J_L, "-J_L", "--J_L",
-                    "Photocurrent density [A/m^2] J_L.");
-    args.AddOption(&J_0, "-J_0", "--J_0",
-                    "Reverse bias density [A/m^2] J_0.");
-    args.AddOption(&V_mp, "-V_mp", "--V_mp",
-                    "Operating voltage [V]. V_mp");
-    args.AddOption(&t_tco, "-t_tco", "--t_tco",
-                    "Thickness of TCO [nm] t_tco.");
-    args.AddOption(&t_metal, "-t_metal", "--t_metal",
-                    "Reverse bias density [A/m^2] t_metal.");
-    args.AddOption(&sigma_tco, "-sigma_tco", "--sigma_tco",
-                    "Conductivity of TCO material. sigma_tco");
-    args.AddOption(&sigma_metal, "-sigma_metal", "--sigma_metal",
-                    "Conductivity of metal material. sigma_metal");
-    args.AddOption(&q, "-q", "--q",
-                    "Conductivity interpolation exponent. q");
-    args.AddOption(&cell_size, "-cell_size", "--cell_size",
-                    "Side length for solar cell. cell_size");
-    args.AddOption(&busbar_width, "-busbar_width", "--busbar_width",
-                    "Busbar length along the left edge. busbar_width");
+   OptionsParser args(argc, argv);
+   args.AddOption(&ref_levels, "-r", "--refine",
+                  "Number of times to refine the mesh uniformly.");
+   args.AddOption(&order, "-o", "--order",
+                  "Order (degree) of the finite elements.");
+   args.AddOption(&alpha, "-alpha", "--alpha-step-length",
+                  "Step length for gradient descent.");
+   args.AddOption(&growth, "-growth", "--alpha-growth-rate",
+                  "Growth rate of step length for gradient descent.");
+   args.AddOption(&epsilon, "-epsilon", "--epsilon-thickness",
+                  "Length scale for ρ.");
+   args.AddOption(&max_it, "-mi", "--max-it",
+                  "Maximum number of gradient descent iterations.");
+   args.AddOption(&itol, "-itol", "--abs-tol",
+                  "Increment exit tolerance.");
+   args.AddOption(&ntol, "-ntol", "--rel-tol",
+                  "Normalized exit tolerance.");
+   //My args
+   args.AddOption(&p, "-p", "--p",
+                  "Shading penalization p.");
+   args.AddOption(&J_L, "-J_L", "--J_L",
+                  "Photocurrent density [A/m^2] J_L.");
+   args.AddOption(&J_0, "-J_0", "--J_0",
+                  "Reverse bias density [A/m^2] J_0.");
+   args.AddOption(&V_mp, "-V_mp", "--V_mp",
+                  "Operating voltage [V]. V_mp");
+   args.AddOption(&t_tco, "-t_tco", "--t_tco",
+                  "Thickness of TCO [m] t_tco.");
+   args.AddOption(&t_metal, "-t_metal", "--t_metal",
+                  "Thickness of metal [m] t_metal.");
+   args.AddOption(&sigma_tco, "-sigma_tco", "--sigma_tco",
+                  "Conductivity of TCO material. sigma_tco");
+   args.AddOption(&sigma_metal, "-sigma_metal", "--sigma_metal",
+                  "Conductivity of metal material. sigma_metal");
+   args.AddOption(&q, "-q", "--q",
+                  "Conductivity interpolation exponent. q");
+   args.AddOption(&cell_size, "-cell_size", "--cell_size",
+                  "Side length for solar cell. cell_size");
+   args.AddOption(&busbar_width, "-busbar_width", "--busbar_width",
+                  "Busbar length along the left edge. busbar_width");
+   args.AddOption(&rho_init, "-rho_init", "--rho_init",
+                  "Initial guess for metal density. rho_init");
+   args.AddOption(&glvis_visualization, "-vis", "--visualization", "-no-vis",
+                  "--no-visualization",
+                  "Enable or disable GLVis visualization.");
+   args.AddOption(&paraview_output, "-pv", "--paraview", "-no-pv",
+                  "--no-paraview",
+                  "Enable or disable ParaView output.");
+   args.Parse();
+   if (!args.Good())
+   {
+      if (myid == 0)
+      {
+         args.PrintUsage(mfem::out);
+      }
+      MPI_Finalize();
+      return 1;
+   }
+   if (myid == 0)
+   {
+      mfem::out << num_procs << " processes created.\n";
+      args.PrintOptions(mfem::out);
+   }
 
-    args.AddOption(&rho_init, "-rho_init", "--rho_init",
-                    "Initial guess for metal density. rho_init");
-    args.AddOption(&glvis_visualization, "-vis", "--visualization", "-no-vis",
-                    "--no-visualization",
-                    "Enable or disable GLVis visualization.");
-    args.AddOption(&paraview_output, "-pv", "--paraview", "-no-pv",
-                    "--no-paraview",
-                    "Enable or disable ParaView output.");
-    args.Parse();
-    if (!args.Good())
-    {
-        args.PrintUsage(mfem::out);
-        return 1;
-    }
-    args.PrintOptions(mfem::out);
-    
+   // Serial mesh first (the ParMesh gets built from it after the BCs are set)
+   Mesh mesh = Mesh::MakeCartesian2D(1, 1, mfem::Element::Type::QUADRILATERAL,
+                                     true, cell_size, cell_size);
+   int dim = mesh.Dimension();
 
-    Mesh mesh = Mesh::MakeCartesian2D(1, 1, mfem::Element::Type::QUADRILATERAL,
-                                        true, cell_size, cell_size);
-    int dim = mesh.Dimension();
-
-
-    // 2. Refine the Mesh - Claude wanted to do this first bc the solar cell is 
-    // small and we need to decribe the busbar finely. Normally this step and 
-    // step 3 are swapped
-
-    for (int lev = 0; lev < ref_levels; lev++)
+   // 2. Refine the Mesh - Claude wanted to do this first bc the solar cell is 
+   // small and we need to decribe the busbar finely. Normally this step and 
+   // step 3 are swapped
+   for (int lev = 0; lev < ref_levels; lev++)
    {
       mesh.UniformRefinement();
    }
 
-    // 3. Set BCs.
-    int n_busbar = 0;
-    for (int i = 0; i<mesh.GetNBE(); i++)
-    {
-        Element * be = mesh.GetBdrElement(i);
-        Array<int> vertices;
-        be->GetVertices(vertices);
-    
-        real_t * coords1 = mesh.GetVertex(vertices[0]);
-        real_t * coords2 = mesh.GetVertex(vertices[1]);
-    
-        Vector center(2);
-        center(0) = 0.5*(coords1[0] + coords2[0]);
-        center(1) = 0.5*(coords1[1] + coords2[1]);
-    
-        //To have a shorter busbar segement - ignore for now
-        //if (abs(center(0) - 0.0) < 1e-10 && abs(center(1) - 0.5*cell_size) < 0.5*busbar_width)
-        //To make the entire left side a busbar
-        if (abs(center(0) - 0.0) < 1e-10)
-        {
-            // the left edge
-            be->SetAttribute(1);
-        }
-        else
-        {
-            // all other boundaries
-            be->SetAttribute(2);
-        }
-    }
-    mesh.SetAttributes();
-    
-    // 4. Define the necessary finite element spaces on the mesh.
-    H1_FECollection state_fec(order, dim); // space for V
-    H1_FECollection filter_fec(order, dim); // space for ρ̃
-    L2_FECollection control_fec(order-1, dim,
-                                BasisType::GaussLobatto); // space for ψ
-    FiniteElementSpace state_fes(&mesh, &state_fec);
-    FiniteElementSpace filter_fes(&mesh, &filter_fec);
-    FiniteElementSpace control_fes(&mesh, &control_fec);
-    
-    int state_size = state_fes.GetTrueVSize();
-    int control_size = control_fes.GetTrueVSize();
-    int filter_size = filter_fes.GetTrueVSize();
-    mfem::out << "Number of state unknowns: " << state_size << std::endl;
-    mfem::out << "Number of filter unknowns: " << filter_size << std::endl;
-    mfem::out << "Number of control unknowns: " << control_size << std::endl;
-    
-    // 5. Set the initial guess for ρ.
-    GridFunction V(&state_fes);
-    GridFunction psi(&control_fes);
-    GridFunction psi_old(&control_fes);
-    GridFunction rho_filter(&filter_fes);
-    V = 0.0;
-    rho_filter = rho_init;
-    psi = inv_sigmoid(rho_init);
-    psi_old = inv_sigmoid(rho_init);
-    
-    // ρ = sigmoid(ψ)
-    MappedGridFunctionCoefficient rho(&psi, sigmoid);
-    // Interpolation of ρ = sigmoid(ψ) in control fes (for ParaView output)
-    GridFunction rho_gf(&control_fes);
-    // ρ - ρ_old = sigmoid(ψ) - sigmoid(ψ_old)
-    DiffMappedGridFunctionCoefficient succ_diff_rho(&psi, &psi_old, sigmoid);
+   // 3. Set BCs (on the SERIAL mesh, before making the ParMesh).
+   for (int i = 0; i < mesh.GetNBE(); i++)
+   {
+      Element * be = mesh.GetBdrElement(i);
+      Array<int> vertices;
+      be->GetVertices(vertices);
 
-    // 6. Set-up the physics solver.
-    int maxat = mesh.bdr_attributes.Max();
-    Array<int> ess_bdr(maxat);
-    ess_bdr = 0;
-    ess_bdr[0] = 1;
-    ConstantCoefficient one(1.0);
+      real_t * coords1 = mesh.GetVertex(vertices[0]);
+      real_t * coords2 = mesh.GetVertex(vertices[1]);
 
-    // Sheet conductances [S] = conductivity * thickness
-    const real_t sigma_tco_sheet = sigma_tco * t_tco;
-    const real_t sigma_metal_sheet = sigma_metal * t_metal;
+      Vector center(2);
+      center(0) = 0.5*(coords1[0] + coords2[0]);
+      center(1) = 0.5*(coords1[1] + coords2[1]);
 
-    //sigma(ρ̃) = sigma_tco_sheet + ρ̃^q * sigma_metal_sheet
-    SIMPInterpolationCoefficient sigma_cf(&rho_filter, sigma_tco_sheet, sigma_tco_sheet + sigma_metal_sheet, q);
-    MappedGridFunctionCoefficient source_cf(&rho_filter, [=](real_t x) {return J_L * pow(1.0 - x, p); });
-    
-    DiffusionSolver * VoltageSolver = new DiffusionSolver();
-    VoltageSolver->SetMesh(&mesh);
-    VoltageSolver->SetOrder(state_fec.GetOrder());
-    VoltageSolver->SetDiffusionCoefficient(&sigma_cf);
-    VoltageSolver->SetRHSCoefficient(&source_cf);
-    VoltageSolver->SetEssentialBoundary(ess_bdr);
-    VoltageSolver->SetupFEM();
+      //To have a shorter busbar segement - ignore for now
+      //if (abs(center(0) - 0.0) < 1e-10 && abs(center(1) - 0.5*cell_size) < 0.5*busbar_width)
+      //To make the entire left side a busbar
+      if (abs(center(0) - 0.0) < 1e-10)
+      {
+         // the left edge
+         be->SetAttribute(1);
+      }
+      else
+      {
+         // all other boundaries
+         be->SetAttribute(2);
+      }
+   }
+   mesh.SetAttributes();
 
+   // Make the parallel mesh, then clear the serial one.
+   // From here on, ONLY use pmesh.
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
 
-    // 7. Set-up the filter solver.
-    ConstantCoefficient eps2_cf(epsilon*epsilon);
-    DiffusionSolver * FilterSolver = new DiffusionSolver();
-    FilterSolver->SetMesh(&mesh);
-    FilterSolver->SetOrder(filter_fec.GetOrder());
-    FilterSolver->SetDiffusionCoefficient(&eps2_cf);
-    FilterSolver->SetMassCoefficient(&one);
-    Array<int> ess_bdr_filter;
-    if (mesh.bdr_attributes.Size())
-    {
-        ess_bdr_filter.SetSize(mesh.bdr_attributes.Max());
-        ess_bdr_filter = 0;
-    }
-    FilterSolver->SetEssentialBoundary(ess_bdr_filter);
-    FilterSolver->SetupFEM();
-    FilterSolver->AssembleDiffusionBilinear();
-    
-    BilinearForm mass(&control_fes);
-    mass.AddDomainIntegrator(new InverseIntegrator(new MassIntegrator(one)));
-    mass.Assemble();
-    SparseMatrix M;
-    Array<int> empty;
-    mass.FormSystemMatrix(empty,M);
+   // 4. Define the necessary finite element spaces on the mesh.
+   H1_FECollection state_fec(order, dim); // space for V
+   H1_FECollection filter_fec(order, dim); // space for ρ̃
+   L2_FECollection control_fec(order-1, dim,
+                               BasisType::GaussLobatto); // space for ψ
+   ParFiniteElementSpace state_fes(&pmesh, &state_fec);
+   ParFiniteElementSpace filter_fes(&pmesh, &filter_fec);
+   ParFiniteElementSpace control_fes(&pmesh, &control_fec);
 
-    // 8. Define the Lagrange multiplier and gradient functions.
-    GridFunction grad(&control_fes);
-    GridFunction w_filter(&filter_fes);
+   HYPRE_BigInt state_size = state_fes.GlobalTrueVSize();
+   HYPRE_BigInt control_size = control_fes.GlobalTrueVSize();
+   HYPRE_BigInt filter_size = filter_fes.GlobalTrueVSize();
+   if (myid == 0)
+   {
+      mfem::out << "Number of state unknowns: " << state_size << std::endl;
+      mfem::out << "Number of filter unknowns: " << filter_size << std::endl;
+      mfem::out << "Number of control unknowns: " << control_size << std::endl;
+   }
 
-    // 9. Define some tools for later.
-    GridFunction onegf(&control_fes);
-    onegf = 1.0;
-    GridFunction zerogf(&control_fes);
-    zerogf = 0.0;
-    LinearForm vol_form(&control_fes);
-    vol_form.AddDomainIntegrator(new DomainLFIntegrator(one));
-    vol_form.Assemble();
-    real_t domain_area = vol_form(onegf);
+   // 5. Set the initial guess for ρ.
+   ParGridFunction V(&state_fes);
+   ParGridFunction psi(&control_fes);
+   ParGridFunction psi_old(&control_fes);
+   ParGridFunction rho_filter(&filter_fes);
+   V = 0.0;
+   rho_filter = rho_init;
+   psi = inv_sigmoid(rho_init);
+   psi_old = inv_sigmoid(rho_init);
 
-    // 10. Connect to GLVis. Prepare for ParaView output.
-    char vishost[] = "localhost";
-    int visport = 19916;
-    socketstream sout_r;
-    if (glvis_visualization)
-    {
-        sout_r.open(vishost, visport);
-        sout_r.precision(8);
-    }
+   // ρ = sigmoid(ψ)
+   MappedGridFunctionCoefficient rho(&psi, sigmoid);
+   // Interpolation of ρ = sigmoid(ψ) in control fes (for ParaView output)
+   ParGridFunction rho_gf(&control_fes);
+   // ρ - ρ_old = sigmoid(ψ) - sigmoid(ψ_old)
+   DiffMappedGridFunctionCoefficient succ_diff_rho(&psi, &psi_old, sigmoid);
 
-    mfem::ParaViewDataCollection paraview_dc("metallization", &mesh);
-    if (paraview_output)
-    {
-        rho_gf.ProjectCoefficient(rho);
-        paraview_dc.SetPrefixPath("ParaView");
-        paraview_dc.SetLevelsOfDetail(order);
-        paraview_dc.SetDataFormat(VTKFormat::BINARY);
-        paraview_dc.SetHighOrderOutput(true);
-        paraview_dc.SetCycle(0);
-        paraview_dc.SetTime(0.0);
-        paraview_dc.RegisterField("voltage",&V);
-        paraview_dc.RegisterField("density",&rho_gf);
-        paraview_dc.RegisterField("filtered_density",&rho_filter);
-        paraview_dc.Save();
-    }
+   // 6. Set-up the physics solver.
+   int maxat = pmesh.bdr_attributes.Max();
+   Array<int> ess_bdr(maxat);
+   ess_bdr = 0;
+   ess_bdr[0] = 1;
+   ConstantCoefficient one(1.0);
 
-    // 11. Iterate:
-    const real_t alpha0 = alpha;
-    for (int k = 1; k <= max_it; k++)
-    {
-        alpha = alpha0 * std::pow((real_t) k, growth);
-        mfem::out << "\n Step = " << k << std::endl;
+   // Sheet conductances [S] = conductivity * thickness
+   const real_t sigma_tco_sheet = sigma_tco * t_tco;
+   const real_t sigma_metal_sheet = sigma_metal * t_metal;
 
-        // Step 1 - Filter Solve
-        FilterSolver->SetRHSCoefficient(&rho);
-        FilterSolver->Solve();
-        rho_filter = *FilterSolver->GetFEMSolution();
+   //sigma(ρ̃) = sigma_tco_sheet + ρ̃^q * sigma_metal_sheet
+   SIMPInterpolationCoefficient sigma_cf(&rho_filter, sigma_tco_sheet,
+                                         sigma_tco_sheet + sigma_metal_sheet, q);
+   MappedGridFunctionCoefficient source_cf(&rho_filter, [=](real_t x)
+   {
+      return J_L * pow(1.0 - x, p);
+   });
 
-        // Step 2 - State Solve: -div(sigma(rho~) grad V) = J_L (1-rho~)^p
-        VoltageSolver->AssembleDiffusionBilinear();   // sigma changed, rebuild matrix
-        VoltageSolver->Solve();
-        V = *VoltageSolver->GetFEMSolution();
+   DiffusionSolver * VoltageSolver = new DiffusionSolver();
+   VoltageSolver->SetMesh(&pmesh);
+   VoltageSolver->SetOrder(state_fec.GetOrder());
+   VoltageSolver->SetDiffusionCoefficient(&sigma_cf);
+   VoltageSolver->SetRHSCoefficient(&source_cf);
+   VoltageSolver->SetEssentialBoundary(ess_bdr);
+   VoltageSolver->SetupFEM();
 
-        // Step 3 - Adjoint filter solve
-        const real_t J_scale = V_mp * J_L;
-        MappedGridFunctionCoefficient shade_cf(&rho_filter, [=](real_t x) { return V_mp * J_L * (1.0 - pow(1.0 - x, p)); });
-        MetallizationSensitivityCoefficient rhs_cf(&rho_filter, &V, sigma_metal_sheet, q, p, J_L, V_mp, J_scale);
-        FilterSolver->SetRHSCoefficient(&rhs_cf);
-        FilterSolver->Solve();
-        w_filter = *FilterSolver->GetFEMSolution();
+   // 7. Set-up the filter solver.
+   ConstantCoefficient eps2_cf(epsilon*epsilon);
+   DiffusionSolver * FilterSolver = new DiffusionSolver();
+   FilterSolver->SetMesh(&pmesh);
+   FilterSolver->SetOrder(filter_fec.GetOrder());
+   FilterSolver->SetDiffusionCoefficient(&eps2_cf);
+   FilterSolver->SetMassCoefficient(&one);
+   Array<int> ess_bdr_filter;
+   if (pmesh.bdr_attributes.Size())
+   {
+      ess_bdr_filter.SetSize(pmesh.bdr_attributes.Max());
+      ess_bdr_filter = 0;
+   }
+   FilterSolver->SetEssentialBoundary(ess_bdr_filter);
+   FilterSolver->SetupFEM();
+   FilterSolver->AssembleDiffusionBilinear();
 
-        // Step 4 - Compute gradient
-        GridFunctionCoefficient w_cf(&w_filter);
-        LinearForm w_rhs(&control_fes);
-        w_rhs.AddDomainIntegrator(new DomainLFIntegrator(w_cf));
-        w_rhs.Assemble();
-        M.Mult(w_rhs, grad);
+   ParBilinearForm mass(&control_fes);
+   mass.AddDomainIntegrator(new InverseIntegrator(new MassIntegrator(one)));
+   mass.Assemble();
+   HypreParMatrix M;
+   Array<int> empty;
+   mass.FormSystemMatrix(empty, M);
 
-        // Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
-        psi.Add(-alpha, grad);
+   // 8. Define the Lagrange multiplier and gradient functions.
+   ParGridFunction grad(&control_fes);
+   ParGridFunction w_filter(&filter_fes);
 
-        // Stopping test (unchanged)
-        real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
-        real_t norm_reduced_gradient = norm_increment / alpha;
-        psi_old = psi;
+   // 9. Define some tools for later.
+   ParGridFunction onegf(&control_fes);
+   onegf = 1.0;
+   ParGridFunction zerogf(&control_fes);
+   zerogf = 0.0;
+   ParLinearForm vol_form(&control_fes);
+   vol_form.AddDomainIntegrator(new DomainLFIntegrator(one));
+   vol_form.Assemble();
+   real_t domain_area = vol_form(onegf);
 
-        // Objective pieces
-        real_t resistive_loss = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
-        LinearForm shade_lf(&filter_fes);
-        shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
-        shade_lf.Assemble();
-        real_t shading_loss = shade_lf.Sum();
-        rho_gf.ProjectCoefficient(rho);
-        real_t coverage = vol_form(rho_gf) / domain_area;
+   // 10. Connect to GLVis. Prepare for ParaView output.
+   char vishost[] = "localhost";
+   int visport = 19916;
+   socketstream sout_r;
+   if (glvis_visualization)
+   {
+      sout_r.open(vishost, visport);
+      sout_r.precision(8);
+   }
 
-        mfem::out << "norm of the reduced gradient = " << norm_reduced_gradient << std::endl;
-        mfem::out << "norm of the increment = " << norm_increment << endl;
-        mfem::out << "max |grad| = " << grad.Normlinf() << std::endl;
-        mfem::out << "resistive loss = " << resistive_loss << std::endl;
-        mfem::out << "shading loss = " << shading_loss << std::endl;
-        mfem::out << "total J = " << resistive_loss + shading_loss << std::endl;
-        mfem::out << "metal coverage = " << coverage << std::endl;
+   mfem::ParaViewDataCollection paraview_dc("metallization", &pmesh);
+   if (paraview_output)
+   {
+      rho_gf.ProjectCoefficient(rho);
+      paraview_dc.SetPrefixPath("ParaView");
+      paraview_dc.SetLevelsOfDetail(order);
+      paraview_dc.SetDataFormat(VTKFormat::BINARY);
+      paraview_dc.SetHighOrderOutput(true);
+      paraview_dc.SetCycle(0);
+      paraview_dc.SetTime(0.0);
+      paraview_dc.RegisterField("voltage", &V);
+      paraview_dc.RegisterField("density", &rho_gf);
+      paraview_dc.RegisterField("filtered_density", &rho_filter);
+      paraview_dc.Save();
+   }
 
-        if (glvis_visualization)
-        {
-            rho_gf.ProjectCoefficient(rho);
-            sout_r << "solution\n" << mesh << rho_gf
-                    << "window_title 'Metal density'\n" << flush;
-                    if (k==1)
-                    {
-        sout_r << "keys Rj****c\n" << std::flush;
-                    }
+   // 11. Iterate:
+   const real_t alpha0 = alpha;
+   for (int k = 1; k <= max_it; k++)
+   {
+      alpha = alpha0 * std::pow((real_t) k, growth);
+      if (myid == 0)
+      {
+         mfem::out << "\n Step = " << k << std::endl;
+      }
 
-        }
-        if (paraview_output)
-        {
-            paraview_dc.SetCycle(k);
-            paraview_dc.SetTime((real_t)k);
-            paraview_dc.Save();
-        }
-        if (norm_reduced_gradient < ntol && norm_increment < itol) 
-        { 
-            break; 
-        }
-    
-    }
+      // Step 1 - Filter Solve
+      FilterSolver->SetRHSCoefficient(&rho);
+      FilterSolver->Solve();
+      rho_filter = *FilterSolver->GetFEMSolution();
 
-    delete VoltageSolver;
-    delete FilterSolver;
-    return 0;
+      // Step 2 - State Solve: -div(sigma(rho~) grad V) = J_L (1-rho~)^p
+      VoltageSolver->AssembleDiffusionBilinear();   // sigma changed, rebuild matrix
+      VoltageSolver->Solve();
+      V = *VoltageSolver->GetFEMSolution();
+
+      // Step 3 - Adjoint filter solve
+      const real_t J_scale = V_mp * J_L;
+      MappedGridFunctionCoefficient shade_cf(&rho_filter, [=](real_t x)
+      {
+         return V_mp * J_L * (1.0 - pow(1.0 - x, p));
+      });
+      MetallizationSensitivityCoefficient rhs_cf(&rho_filter, &V, sigma_metal_sheet,
+                                                 q, p, J_L, V_mp, J_scale);
+      FilterSolver->SetRHSCoefficient(&rhs_cf);
+      FilterSolver->Solve();
+      w_filter = *FilterSolver->GetFEMSolution();
+
+      // Step 4 - Compute gradient
+      GridFunctionCoefficient w_cf(&w_filter);
+      ParLinearForm w_rhs(&control_fes);
+      w_rhs.AddDomainIntegrator(new DomainLFIntegrator(w_cf));
+      w_rhs.Assemble();
+      M.Mult(w_rhs, grad);
+
+      // Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
+      psi.Add(-alpha, grad);
+
+      // Stopping test (unchanged) - these are global already in parallel
+      real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
+      real_t norm_reduced_gradient = norm_increment / alpha;
+      psi_old = psi;
+
+      // Objective pieces (resistive/shading/max_grad are rank-local -> reduce)
+      real_t resistive_loss = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
+      ParLinearForm shade_lf(&filter_fes);
+      shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
+      shade_lf.Assemble();
+      real_t shading_loss = shade_lf.Sum();
+      rho_gf.ProjectCoefficient(rho);
+      real_t coverage = vol_form(rho_gf) / domain_area;
+      real_t max_grad = grad.Normlinf();
+
+      // Every rank must call these (keep them OUTSIDE the myid == 0 block)
+      MPI_Allreduce(MPI_IN_PLACE, &resistive_loss, 1, MPITypeMap<real_t>::mpi_type,
+                    MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, &shading_loss, 1, MPITypeMap<real_t>::mpi_type,
+                    MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, &max_grad, 1, MPITypeMap<real_t>::mpi_type,
+                    MPI_MAX, MPI_COMM_WORLD);
+
+      if (myid == 0)
+      {
+         mfem::out << "norm of the reduced gradient = " << norm_reduced_gradient << std::endl;
+         mfem::out << "norm of the increment = " << norm_increment << endl;
+         mfem::out << "max |grad| = " << max_grad << std::endl;
+         mfem::out << "resistive loss = " << resistive_loss << std::endl;
+         mfem::out << "shading loss = " << shading_loss << std::endl;
+         mfem::out << "total J = " << resistive_loss + shading_loss << std::endl;
+         mfem::out << "metal coverage = " << coverage << std::endl;
+      }
+
+      if (glvis_visualization)
+      {
+         rho_gf.ProjectCoefficient(rho);
+         sout_r << "parallel " << num_procs << " " << myid << "\n";
+         sout_r << "solution\n" << pmesh << rho_gf
+                << "window_title 'Metal density'\n" << flush;
+         if (k == 1 && myid == 0)
+         {
+            sout_r << "keys Rj****c\n" << std::flush;
+         }
+      }
+      if (paraview_output)
+      {
+         paraview_dc.SetCycle(k);
+         paraview_dc.SetTime((real_t)k);
+         paraview_dc.Save();
+      }
+      if (norm_reduced_gradient < ntol && norm_increment < itol)
+      {
+         break;
+      }
+   }
+
+   delete VoltageSolver;
+   delete FilterSolver;
+   return 0;
 }
- 

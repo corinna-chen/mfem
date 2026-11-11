@@ -115,6 +115,8 @@ class MetallizationSensitivityCoefficient : public Coefficient
 protected:
    GridFunction *rho_filter, *V;
    real_t sig_metal_sheet, q, p, J_L, V_mp, scale;
+
+   
    Vector gradV;
 public:
    MetallizationSensitivityCoefficient(GridFunction *rho_filter_, GridFunction *V_,

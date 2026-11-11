@@ -151,7 +151,14 @@ int main(int argc, char *argv[])
    int ref_levels = 7; //10 for the element size to be 0.1mm  or have wider busbar and ε
    int order = 2;
    real_t alpha = 0.005; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
-   real_t growth = 0;
+
+   // Backtracking line search (adaptive alpha_k)
+   real_t armijo_c = 1e-4;   // sufficient decrease constant
+   real_t bt_shrink = 0.5;   // alpha <- bt_shrink * alpha on a rejected step
+   real_t alpha_grow = 1.5;  // alpha <- alpha_grow * alpha after a step accepted with no backtracking
+   int bt_max = 20;          // max backtracks per iteration
+
+   // real_t growth = 0;
    real_t epsilon = 0.01; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012), but trying 6 didnt really change anything
    int max_it = 1e3;
    real_t itol = 1e-6;
@@ -182,8 +189,17 @@ int main(int argc, char *argv[])
                   "Order (degree) of the finite elements.");
    args.AddOption(&alpha, "-alpha", "--alpha-step-length",
                   "Step length for gradient descent.");
-   args.AddOption(&growth, "-growth", "--alpha-growth-rate",
-                  "Growth rate of step length for gradient descent.");
+   args.AddOption(&armijo_c, "-armijo", "--armijo-c",
+                  "Armijo sufficient decrease constant.");
+   args.AddOption(&bt_shrink, "-bt-shrink", "--backtrack-shrink",
+                  "Step length shrink factor on a rejected step.");
+   args.AddOption(&alpha_grow, "-alpha-grow", "--alpha-grow",
+                  "Step length growth factor after an accepted step with no backtracking.");
+   args.AddOption(&bt_max, "-bt-max", "--backtrack-max",
+                  "Maximum number of backtracks per iteration.");
+
+   // args.AddOption(&growth, "-growth", "--alpha-growth-rate",
+   //                "Growth rate of step length for gradient descent.");
    args.AddOption(&epsilon, "-epsilon", "--epsilon-thickness",
                   "Length scale for ρ.");
    args.AddOption(&max_it, "-mi", "--max-it",
@@ -415,10 +431,12 @@ int main(int argc, char *argv[])
    }
 
    // 11. Iterate:
-   const real_t alpha0 = alpha;
+  
+   // const real_t alpha0 = alpha;
+
    for (int k = 1; k <= max_it; k++)
    {
-      alpha = alpha0 * std::pow((real_t) k, growth);
+      // alpha = alpha0 * std::pow((real_t) k, growth);
       if (myid == 0)
       {
          mfem::out << "\n Step = " << k << std::endl;
@@ -433,6 +451,7 @@ int main(int argc, char *argv[])
       VoltageSolver->AssembleDiffusionBilinear();   // sigma changed, rebuild matrix
       VoltageSolver->Solve();
       V = *VoltageSolver->GetFEMSolution();
+
 
       // Step 3 - Adjoint filter solve
       const real_t J_scale = V_mp * J_L;
@@ -453,23 +472,93 @@ int main(int argc, char *argv[])
       w_rhs.Assemble();
       M.Mult(w_rhs, grad);
 
-      // Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
-      psi.Add(-alpha, grad);
+      // OLD Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
+      // psi.Add(-alpha, grad);
+      
+      // NEW Step 5 - Backtracking line search on alpha_k (replaces psi.Add(-alpha, grad))
+      // alpha carries over from the last iteration: it shrinks on a rejected step and grows after a clean one.
+      // psi_old == psi here (it is set at the end of the previous iteration).
+      real_t resistive_loss = 0.0, shading_loss = 0.0;
+      // Global objective J/J_scale at whatever state (V, rho_filter) is current.
+      // J_scale is needed because the gradient is the derivative of J/J_scale.
+      auto objective = [&]() -> real_t
+      {
+         real_t loc[2];
+         loc[0] = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
+         ParLinearForm shade_lf(&filter_fes);
+         shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
+         shade_lf.Assemble();
+         loc[1] = shade_lf.Sum();
+         MPI_Allreduce(MPI_IN_PLACE, loc, 2, MPITypeMap<real_t>::mpi_type,
+                       MPI_SUM, MPI_COMM_WORLD);
+         resistive_loss = loc[0];
+         shading_loss = loc[1];
+         return (loc[0] + loc[1]) / J_scale;
+      };
+ 
+      real_t J_cur = objective();   // J at the current psi (Steps 1-2 already solved it)
+      int n_bt = 0;                 // number of rejected steps this iteration
+      for (int bt = 0; ; bt++)
+      {
+         // trial step
+         psi = psi_old;
+         psi.Add(-alpha, grad);
+ 
+         // redo Steps 1-2 at the trial psi
+         FilterSolver->SetRHSCoefficient(&rho);
+         FilterSolver->Solve();
+         rho_filter = *FilterSolver->GetFEMSolution();
+         VoltageSolver->AssembleDiffusionBilinear();
+         VoltageSolver->Solve();
+         V = *VoltageSolver->GetFEMSolution();
+         real_t J_trial = objective();
+ 
+         // predicted change: (G, rho_trial - rho_old), negative for a descent step
+         ParLinearForm inner_lf(&control_fes);
+         inner_lf.AddDomainIntegrator(new DomainLFIntegrator(succ_diff_rho));
+         inner_lf.Assemble();
+         real_t predicted = InnerProduct(MPI_COMM_WORLD, inner_lf, grad);
+ 
+         // Armijo test. J_trial and predicted are global, so every rank agrees.
+         if (J_trial <= J_cur + armijo_c * predicted) { break; }
+         if (bt == bt_max)
+         {
+            if (myid == 0)
+            {
+               mfem::out << "WARNING: hit max backtracks, taking smallest step." << std::endl;
+            }
+            break;
+         }
+         alpha *= bt_shrink;
+         n_bt++;
+      }
 
-      // Stopping test (unchanged) - these are global already in parallel
+      // OLD Stopping test (unchanged) - these are global already in parallel
+      // real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
+      // real_t norm_reduced_gradient = norm_increment / alpha;
+      // psi_old = psi;
+      
+      // Stopping test (unchanged) - alpha is now the step actually taken
       real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
       real_t norm_reduced_gradient = norm_increment / alpha;
       psi_old = psi;
 
-      // Objective pieces (resistive/shading/max_grad are rank-local -> reduce)
-      real_t resistive_loss = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
-      ParLinearForm shade_lf(&filter_fes);
-      shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
-      shade_lf.Assemble();
-      real_t shading_loss = shade_lf.Sum();
+      // Other diagnostics (resistive/shading loss were already set by objective())
       rho_gf.ProjectCoefficient(rho);
       real_t coverage = vol_form(rho_gf) / domain_area;
       real_t max_grad = grad.Normlinf();
+      MPI_Allreduce(MPI_IN_PLACE, &max_grad, 1, MPITypeMap<real_t>::mpi_type,
+                    MPI_MAX, MPI_COMM_WORLD);
+
+      // Objective pieces (resistive/shading/max_grad are rank-local -> reduce)
+      resistive_loss = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
+      ParLinearForm shade_lf(&filter_fes);
+      shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
+      shade_lf.Assemble();
+      shading_loss = shade_lf.Sum();
+      rho_gf.ProjectCoefficient(rho);
+      coverage = vol_form(rho_gf) / domain_area;
+      max_grad = grad.Normlinf();
 
       // Every rank must call these (keep them OUTSIDE the myid == 0 block)
       MPI_Allreduce(MPI_IN_PLACE, &resistive_loss, 1, MPITypeMap<real_t>::mpi_type,
@@ -507,6 +596,8 @@ int main(int argc, char *argv[])
          paraview_dc.SetTime((real_t)k);
          paraview_dc.Save();
       }
+
+      if (n_bt == 0) { alpha *= alpha_grow; } 
       if (norm_reduced_gradient < ntol && norm_increment < itol)
       {
          break;

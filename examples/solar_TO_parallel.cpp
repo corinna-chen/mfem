@@ -159,7 +159,7 @@ int main(int argc, char *argv[])
    int bt_max = 20;          // max backtracks per iteration
 
    // real_t growth = 0;
-   real_t epsilon = 0.01; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012), but trying 6 didnt really change anything
+   real_t epsilon = 0.05; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012), but trying 6 didnt really change anything
    int max_it = 1e3;
    real_t itol = 1e-6;
    real_t ntol = 1e-4;
@@ -254,6 +254,7 @@ int main(int argc, char *argv[])
       mfem::out << num_procs << " processes created.\n";
       args.PrintOptions(mfem::out);
    }
+   epsilon *= cell_size;
 
    // Serial mesh first (the ParMesh gets built from it after the BCs are set)
    Mesh mesh = Mesh::MakeCartesian2D(1, 1, mfem::Element::Type::QUADRILATERAL,
@@ -287,8 +288,12 @@ int main(int argc, char *argv[])
       //To make the entire left side a busbar
       if (abs(center(0) - 0.0) < 1e-10)
       {
+         real_t half_cell_size = cell_size/2;
+         if (abs(abs(center(1)-half_cell_size)-half_cell_size) < 0.05*cell_size)
+         {
          // the left edge
          be->SetAttribute(1);
+         }
       }
       else
       {
@@ -585,7 +590,7 @@ int main(int argc, char *argv[])
          sout_r << "parallel " << num_procs << " " << myid << "\n";
          sout_r << "solution\n" << pmesh << rho_gf
                 << "window_title 'Metal density'\n" << flush;
-         if (k == 1 && myid == 0)
+         if (k == 1)
          {
             sout_r << "keys Rj****c\n" << std::flush;
          }
@@ -597,11 +602,15 @@ int main(int argc, char *argv[])
          paraview_dc.Save();
       }
 
-      if (n_bt == 0) { alpha *= alpha_grow; } 
       if (norm_reduced_gradient < ntol && norm_increment < itol)
       {
          break;
       }
+      // instead of this,
+      if (n_bt == 0) { alpha *= alpha_grow; } 
+      // do this
+      // alpha_trial = abs(<rho - rho_old, psi - psi_old> / <rho - rho_old, df - df_old>);
+      // alpha_trial = abs(InnerProduct(comm, diff_rho, diff_psi) / InnerProduct(diff_rho, diff_w));
    }
 
    delete VoltageSolver;

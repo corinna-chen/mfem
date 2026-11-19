@@ -496,4 +496,8 @@ TAGS
 .vscode
 
 
-examples/solar_TO_parallel
+examples/**
+!examples/**/*.cpp
+!examples/**/*.hpp
+!examples/**/makefile
+!examples/**/CMakeLists.txt

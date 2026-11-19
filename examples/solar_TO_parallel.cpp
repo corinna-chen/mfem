@@ -172,7 +172,7 @@ int main(int argc, char *argv[])
    real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
    // conductivity interpolation exponent, will have to decide.
    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
-   real_t p = 2; // shading penalization
+   real_t p = 3; // shading penalization
    real_t q = 3; 
    real_t rho_init = 0.1; //Initial guess for metal density on the grid
    real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
@@ -285,7 +285,7 @@ int main(int argc, char *argv[])
 
       //To have a shorter busbar segement - ignore for now
       //if (abs(center(0) - 0.0) < 1e-10 && abs(center(1) - 0.5*cell_size) < 0.5*busbar_width)
-      //To make the entire left side a busbar
+      //wo short contacts at the left-edge corners.
       if (abs(center(0) - 0.0) < 1e-10)
       {
          real_t half_cell_size = cell_size/2;
@@ -398,6 +398,9 @@ int main(int argc, char *argv[])
    // 8. Define the Lagrange multiplier and gradient functions.
    ParGridFunction grad(&control_fes);
    ParGridFunction w_filter(&filter_fes);
+   ParGridFunction grad_old(&control_fes);
+   ParGridFunction rho_old_gf(&control_fes);
+   grad_old = 0.0;
 
    // 9. Define some tools for later.
    ParGridFunction onegf(&control_fes);
@@ -441,6 +444,16 @@ int main(int argc, char *argv[])
 
    for (int k = 1; k <= max_it; k++)
    {
+      // Save previous rho and gradient for adaptive alpha
+      rho_gf.ProjectCoefficient(rho);
+      rho_old_gf = rho_gf;
+
+      // Save previous gradient
+      if (k > 1)
+      {
+         grad_old = grad;
+      }
+
       // alpha = alpha0 * std::pow((real_t) k, growth);
       if (myid == 0)
       {
@@ -471,6 +484,7 @@ int main(int argc, char *argv[])
       w_filter = *FilterSolver->GetFEMSolution();
 
       // Step 4 - Compute gradient
+      // ψ → ρ → ρ̃ → V (state) → J is the order - back prop does this backwards
       GridFunctionCoefficient w_cf(&w_filter);
       ParLinearForm w_rhs(&control_fes);
       w_rhs.AddDomainIntegrator(new DomainLFIntegrator(w_cf));
@@ -543,10 +557,29 @@ int main(int argc, char *argv[])
       // real_t norm_reduced_gradient = norm_increment / alpha;
       // psi_old = psi;
       
-      // Stopping test (unchanged) - alpha is now the step actually taken
+      // // Stopping test (unchanged) - alpha is now the step actually taken 
       real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
       real_t norm_reduced_gradient = norm_increment / alpha;
       psi_old = psi;
+
+      // Current rho
+      rho_gf.ProjectCoefficient(rho);
+      
+
+      // rho - rho_old
+      ParGridFunction diff_rho(&control_fes);
+      diff_rho = rho_gf;
+      diff_rho -= rho_old_gf;
+
+      // psi - psi_old
+      ParGridFunction diff_psi(&control_fes);
+      diff_psi = psi;
+      diff_psi -= psi_old;
+
+      // grad - grad_old
+      ParGridFunction diff_grad(&control_fes);
+      diff_grad = grad;
+      diff_grad -= grad_old;
 
       // Other diagnostics (resistive/shading loss were already set by objective())
       rho_gf.ProjectCoefficient(rho);
@@ -606,11 +639,6 @@ int main(int argc, char *argv[])
       {
          break;
       }
-      // instead of this,
-      if (n_bt == 0) { alpha *= alpha_grow; } 
-      // do this
-      // alpha_trial = abs(<rho - rho_old, psi - psi_old> / <rho - rho_old, df - df_old>);
-      // alpha_trial = abs(InnerProduct(comm, diff_rho, diff_psi) / InnerProduct(diff_rho, diff_w));
    }
 
    delete VoltageSolver;

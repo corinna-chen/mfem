@@ -97,8 +97,6 @@ for k = 1..max_it:
 /* ------------- NOTES -------------
     Things that need to be fixed: 
     1. play around with the parameters
-    2. how do i get the diagram to be more solar cell like
-    3. refine mesh before boundary conditions
 */
 
 #include "mfem.hpp"
@@ -172,7 +170,7 @@ int main(int argc, char *argv[])
    real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
    // conductivity interpolation exponent, will have to decide.
    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
-   real_t p = 3; // shading penalization
+   real_t p = 5; // shading penalization
    real_t q = 3; // conductance penalization
    real_t rho_init = 0.2; //Initial guess for metal density on the grid
    real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
@@ -353,14 +351,6 @@ int main(int argc, char *argv[])
    const real_t sigma_tco_sheet = sigma_tco * t_tco;
    const real_t sigma_metal_sheet = sigma_metal * t_metal;
 
-   //sigma(ρ̃) = sigma_tco_sheet + ρ̃^q * sigma_metal_sheet
-   // SIMPInterpolationCoefficient sigma_cf(&rho_filter, sigma_tco_sheet,
-   //                                       sigma_tco_sheet + sigma_metal_sheet, q);
-   // MappedGridFunctionCoefficient source_cf(&rho_filter, [=](real_t x)
-   // {
-   //    return J_L * pow(1.0 - x, p);
-   // });
-
    // added this after impossible cell was generated
       MappedGridFunctionCoefficient sigma_cf(&rho_filter, [=](real_t x)
    {
@@ -408,9 +398,6 @@ int main(int argc, char *argv[])
    // 8. Define the Lagrange multiplier and gradient functions.
    ParGridFunction grad(&control_fes);
    ParGridFunction w_filter(&filter_fes);
-   // ParGridFunction grad_old(&control_fes);
-   // ParGridFunction rho_old_gf(&control_fes);
-   // grad_old = 0.0;
 
    // 9. Define some tools for later.
    ParGridFunction onegf(&control_fes);
@@ -459,13 +446,6 @@ int main(int argc, char *argv[])
    {
       // Save previous rho and gradient for adaptive alpha
        rho_gf.ProjectCoefficient(rho);
-      // rho_old_gf = rho_gf;
-
-      // // Save previous gradient
-      // if (k > 1)
-      // {
-      //    grad_old = grad;
-      // }
 
       // alpha = alpha0 * std::pow((real_t) k, growth);
       if (myid == 0)
@@ -507,13 +487,8 @@ int main(int argc, char *argv[])
       M.Mult(w_rhs, grad);
 
       // BB initial step for the line search (replaces alpha_grow).
-      // i believe i added this part here
-      // alpha_trial = abs(<rho - rho_old, psi - psi_old> / <rho - rho_old, df - df_old>);
-      // alpha_trial = abs(InnerProduct(comm, diff_rho, diff_psi) / InnerProduct(diff_rho, diff_w));
-
-      // alpha = | (drho, dpsi) / (drho, dgrad) |, using the change since the last iteration.
-      // k == 1 has no previous iterate, so it just uses -alpha.
-      rho_gf.ProjectCoefficient(rho);          // rho at the current psi, in the control space
+      // k == 1 uses -alpha.
+      rho_gf.ProjectCoefficient(rho); // rho at the current psi, in the control space
       if (k > 1)
       {
          diff_psi = psi;     
@@ -537,12 +512,10 @@ int main(int argc, char *argv[])
       rho_prev = rho_gf;  
       grad_prev = grad;   // save BEFORE the line search changes psi
 
-      // OLD Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
-      // psi.Add(-alpha, grad);
-      
-      // NEW Step 5 - Backtracking line search on alpha_k (replaces psi.Add(-alpha, grad))
+      // Step 5 - Backtracking line search on alpha_k (replaces psi.Add(-alpha, grad))
       // alpha carries over from the last iteration: it shrinks on a rejected step and grows after a clean one.
       // psi_old == psi here (it is set at the end of the previous iteration).
+      
       real_t resistive_loss = 0.0, shading_loss = 0.0;
       // Global objective J/J_scale at whatever state (V, rho_filter) is current.
       // J_scale is needed because the gradient is the derivative of J/J_scale.
@@ -598,11 +571,6 @@ int main(int argc, char *argv[])
          alpha *= bt_shrink;
          n_bt++;
       }
-
-      // OLD Stopping test (unchanged) - these are global already in parallel
-      // real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
-      // real_t norm_reduced_gradient = norm_increment / alpha;
-      // psi_old = psi;
       
       // // Stopping test (unchanged) - alpha is now the step actually taken 
       real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
@@ -611,22 +579,6 @@ int main(int argc, char *argv[])
 
       // Current rho
       rho_gf.ProjectCoefficient(rho);
-      
-
-      // // rho - rho_old
-      // ParGridFunction diff_rho(&control_fes);
-      // diff_rho = rho_gf;
-      // diff_rho -= rho_old_gf;
-
-      // // psi - psi_old
-      // ParGridFunction diff_psi(&control_fes);
-      // diff_psi = psi;
-      // diff_psi -= psi_old;
-
-      // // grad - grad_old
-      // ParGridFunction diff_grad(&control_fes);
-      // diff_grad = grad;
-      // diff_grad -= grad_old;
 
       // Other diagnostics (resistive/shading loss were already set by objective())
       rho_gf.ProjectCoefficient(rho);
@@ -688,36 +640,6 @@ int main(int argc, char *argv[])
          break;
       }
    }
-
-   // ParGridFunction rho_prev(&control_fes), psi_prev(&control_fes), grad_prev(&control_fes);
-   // real_t alpha_min = 1e-6, alpha_max = 1.0;   // tune these
-   // if (k > 1)
-   //    {
-   //       // <rho-rho_old, psi-psi_old>
-   //       real_t numerator =
-   //          InnerProduct(MPI_COMM_WORLD, diff_rho, diff_psi);
-
-
-   //       // <rho-rho_old, grad-grad_old>
-   //       real_t denominator =
-   //          InnerProduct(MPI_COMM_WORLD, diff_rho, diff_grad);
-
-
-   //       if (fabs(denominator) > 1e-14)
-   //       {
-   //          real_t alpha_trial = fabs(numerator / denominator);
-
-
-   //          if (std::isfinite(alpha_trial) && alpha_trial > 0.0)
-   //          {
-   //                alpha = alpha_trial;
-   //          }
-   //       }
-   //    }
-   //    // Save current values for next iteration
-   //    psi_old = psi;
-   //    grad_old = grad;
-   // }
 
   delete VoltageSolver;
   delete FilterSolver;

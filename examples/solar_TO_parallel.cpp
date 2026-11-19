@@ -109,7 +109,7 @@ for k = 1..max_it:
 using namespace std;
 using namespace mfem;
 
-// Claude says this is needed LOL
+
 class MetallizationSensitivityCoefficient : public Coefficient
 {
 protected:
@@ -148,9 +148,9 @@ int main(int argc, char *argv[])
 
    // 1. Parse command-line options.
 
-   int ref_levels = 7; //10 for the element size to be 0.1mm  or have wider busbar and ε
+   int ref_levels = 8; //10 for the element size to be 0.1mm  or have wider busbar and ε
    int order = 2;
-   real_t alpha = 0.005; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
+   real_t alpha = 0.01; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
 
    // Backtracking line search (adaptive alpha_k)
    real_t armijo_c = 1e-4;   // sufficient decrease constant
@@ -159,7 +159,7 @@ int main(int argc, char *argv[])
    int bt_max = 20;          // max backtracks per iteration
 
    // real_t growth = 0;
-   real_t epsilon = 0.05; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012), but trying 6 didnt really change anything
+   real_t epsilon = 0.0006; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012)
    int max_it = 1e3;
    real_t itol = 1e-6;
    real_t ntol = 1e-4;
@@ -173,8 +173,8 @@ int main(int argc, char *argv[])
    // conductivity interpolation exponent, will have to decide.
    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
    real_t p = 3; // shading penalization
-   real_t q = 3; 
-   real_t rho_init = 0.1; //Initial guess for metal density on the grid
+   real_t q = 3; // conductance penalization
+   real_t rho_init = 0.2; //Initial guess for metal density on the grid
    real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
    real_t cell_size = 0.156; // side length of a stnd square solar cell [m]
    real_t busbar_width = 0.001; //busbar length along the left edge of the cell [m]
@@ -261,9 +261,7 @@ int main(int argc, char *argv[])
                                      true, cell_size, cell_size);
    int dim = mesh.Dimension();
 
-   // 2. Refine the Mesh - Claude wanted to do this first bc the solar cell is 
-   // small and we need to decribe the busbar finely. Normally this step and 
-   // step 3 are swapped
+   // 2. Refine the Mesh
    for (int lev = 0; lev < ref_levels; lev++)
    {
       mesh.UniformRefinement();
@@ -356,11 +354,23 @@ int main(int argc, char *argv[])
    const real_t sigma_metal_sheet = sigma_metal * t_metal;
 
    //sigma(ρ̃) = sigma_tco_sheet + ρ̃^q * sigma_metal_sheet
-   SIMPInterpolationCoefficient sigma_cf(&rho_filter, sigma_tco_sheet,
-                                         sigma_tco_sheet + sigma_metal_sheet, q);
+   // SIMPInterpolationCoefficient sigma_cf(&rho_filter, sigma_tco_sheet,
+   //                                       sigma_tco_sheet + sigma_metal_sheet, q);
+   // MappedGridFunctionCoefficient source_cf(&rho_filter, [=](real_t x)
+   // {
+   //    return J_L * pow(1.0 - x, p);
+   // });
+
+   // added this after impossible cell was generated
+      MappedGridFunctionCoefficient sigma_cf(&rho_filter, [=](real_t x)
+   {
+      real_t c = std::min(std::max(x, real_t(0.0)), real_t(1.0));
+      return sigma_tco_sheet + pow(c, q) * sigma_metal_sheet;
+   });
    MappedGridFunctionCoefficient source_cf(&rho_filter, [=](real_t x)
    {
-      return J_L * pow(1.0 - x, p);
+      real_t c = std::min(std::max(x, real_t(0.0)), real_t(1.0));
+      return J_L * pow(1.0 - c, p);
    });
 
    DiffusionSolver * VoltageSolver = new DiffusionSolver();
@@ -398,9 +408,9 @@ int main(int argc, char *argv[])
    // 8. Define the Lagrange multiplier and gradient functions.
    ParGridFunction grad(&control_fes);
    ParGridFunction w_filter(&filter_fes);
-   ParGridFunction grad_old(&control_fes);
-   ParGridFunction rho_old_gf(&control_fes);
-   grad_old = 0.0;
+   // ParGridFunction grad_old(&control_fes);
+   // ParGridFunction rho_old_gf(&control_fes);
+   // grad_old = 0.0;
 
    // 9. Define some tools for later.
    ParGridFunction onegf(&control_fes);
@@ -439,20 +449,23 @@ int main(int argc, char *argv[])
    }
 
    // 11. Iterate:
-  
-   // const real_t alpha0 = alpha;
+
+   // Storage for the Barzilai-Borwein step (previous iterate's psi, rho, gradient)
+   ParGridFunction psi_prev(&control_fes), rho_prev(&control_fes), grad_prev(&control_fes);
+   ParGridFunction diff_psi(&control_fes), diff_rho(&control_fes), diff_grad(&control_fes);
+   const real_t alpha_min = 1e-8, alpha_max = 1e3; // tune these
 
    for (int k = 1; k <= max_it; k++)
    {
       // Save previous rho and gradient for adaptive alpha
-      rho_gf.ProjectCoefficient(rho);
-      rho_old_gf = rho_gf;
+       rho_gf.ProjectCoefficient(rho);
+      // rho_old_gf = rho_gf;
 
-      // Save previous gradient
-      if (k > 1)
-      {
-         grad_old = grad;
-      }
+      // // Save previous gradient
+      // if (k > 1)
+      // {
+      //    grad_old = grad;
+      // }
 
       // alpha = alpha0 * std::pow((real_t) k, growth);
       if (myid == 0)
@@ -475,8 +488,10 @@ int main(int argc, char *argv[])
       const real_t J_scale = V_mp * J_L;
       MappedGridFunctionCoefficient shade_cf(&rho_filter, [=](real_t x)
       {
-         return V_mp * J_L * (1.0 - pow(1.0 - x, p));
+         real_t c = std::min(std::max(x, real_t(0.0)), real_t(1.0));
+         return V_mp * J_L * (1.0 - pow(1.0 - c, p));
       });
+      
       MetallizationSensitivityCoefficient rhs_cf(&rho_filter, &V, sigma_metal_sheet,
                                                  q, p, J_L, V_mp, J_scale);
       FilterSolver->SetRHSCoefficient(&rhs_cf);
@@ -490,6 +505,37 @@ int main(int argc, char *argv[])
       w_rhs.AddDomainIntegrator(new DomainLFIntegrator(w_cf));
       w_rhs.Assemble();
       M.Mult(w_rhs, grad);
+
+      // BB initial step for the line search (replaces alpha_grow).
+      // i believe i added this part here
+      // alpha_trial = abs(<rho - rho_old, psi - psi_old> / <rho - rho_old, df - df_old>);
+      // alpha_trial = abs(InnerProduct(comm, diff_rho, diff_psi) / InnerProduct(diff_rho, diff_w));
+
+      // alpha = | (drho, dpsi) / (drho, dgrad) |, using the change since the last iteration.
+      // k == 1 has no previous iterate, so it just uses -alpha.
+      rho_gf.ProjectCoefficient(rho);          // rho at the current psi, in the control space
+      if (k > 1)
+      {
+         diff_psi = psi;     
+         diff_psi  -= psi_prev;
+
+         diff_rho = rho_gf;  
+         diff_rho  -= rho_prev;
+
+         diff_grad = grad;   
+         diff_grad -= grad_prev;
+
+         real_t num = InnerProduct(MPI_COMM_WORLD, diff_rho, diff_psi);
+         real_t den = InnerProduct(MPI_COMM_WORLD, diff_rho, diff_grad);
+         if (std::abs(den) > 1e-30)
+         {
+            alpha = std::min(std::max(std::abs(num / den), alpha_min), alpha_max);
+         }
+      }
+
+      psi_prev = psi;  
+      rho_prev = rho_gf;  
+      grad_prev = grad;   // save BEFORE the line search changes psi
 
       // OLD Step 5 - Update design variable psi <- psi - alpha*G  (no volume projection)
       // psi.Add(-alpha, grad);
@@ -539,7 +585,8 @@ int main(int argc, char *argv[])
          real_t predicted = InnerProduct(MPI_COMM_WORLD, inner_lf, grad);
  
          // Armijo test. J_trial and predicted are global, so every rank agrees.
-         if (J_trial <= J_cur + armijo_c * predicted) { break; }
+         bool valid = std::isfinite(J_trial) && resistive_loss >= 0.0;
+         if (valid && J_trial <= J_cur + armijo_c * predicted) { break; }
          if (bt == bt_max)
          {
             if (myid == 0)
@@ -566,20 +613,20 @@ int main(int argc, char *argv[])
       rho_gf.ProjectCoefficient(rho);
       
 
-      // rho - rho_old
-      ParGridFunction diff_rho(&control_fes);
-      diff_rho = rho_gf;
-      diff_rho -= rho_old_gf;
+      // // rho - rho_old
+      // ParGridFunction diff_rho(&control_fes);
+      // diff_rho = rho_gf;
+      // diff_rho -= rho_old_gf;
 
-      // psi - psi_old
-      ParGridFunction diff_psi(&control_fes);
-      diff_psi = psi;
-      diff_psi -= psi_old;
+      // // psi - psi_old
+      // ParGridFunction diff_psi(&control_fes);
+      // diff_psi = psi;
+      // diff_psi -= psi_old;
 
-      // grad - grad_old
-      ParGridFunction diff_grad(&control_fes);
-      diff_grad = grad;
-      diff_grad -= grad_old;
+      // // grad - grad_old
+      // ParGridFunction diff_grad(&control_fes);
+      // diff_grad = grad;
+      // diff_grad -= grad_old;
 
       // Other diagnostics (resistive/shading loss were already set by objective())
       rho_gf.ProjectCoefficient(rho);
@@ -608,6 +655,7 @@ int main(int argc, char *argv[])
 
       if (myid == 0)
       {
+         mfem::out << "alpha = " << alpha << "  (backtracks: " << n_bt << ")" << std::endl;
          mfem::out << "norm of the reduced gradient = " << norm_reduced_gradient << std::endl;
          mfem::out << "norm of the increment = " << norm_increment << endl;
          mfem::out << "max |grad| = " << max_grad << std::endl;
@@ -641,7 +689,38 @@ int main(int argc, char *argv[])
       }
    }
 
-   delete VoltageSolver;
-   delete FilterSolver;
-   return 0;
+   // ParGridFunction rho_prev(&control_fes), psi_prev(&control_fes), grad_prev(&control_fes);
+   // real_t alpha_min = 1e-6, alpha_max = 1.0;   // tune these
+   // if (k > 1)
+   //    {
+   //       // <rho-rho_old, psi-psi_old>
+   //       real_t numerator =
+   //          InnerProduct(MPI_COMM_WORLD, diff_rho, diff_psi);
+
+
+   //       // <rho-rho_old, grad-grad_old>
+   //       real_t denominator =
+   //          InnerProduct(MPI_COMM_WORLD, diff_rho, diff_grad);
+
+
+   //       if (fabs(denominator) > 1e-14)
+   //       {
+   //          real_t alpha_trial = fabs(numerator / denominator);
+
+
+   //          if (std::isfinite(alpha_trial) && alpha_trial > 0.0)
+   //          {
+   //                alpha = alpha_trial;
+   //          }
+   //       }
+   //    }
+   //    // Save current values for next iteration
+   //    psi_old = psi;
+   //    grad_old = grad;
+   // }
+
+  delete VoltageSolver;
+  delete FilterSolver;
+  return 0;
+
 }

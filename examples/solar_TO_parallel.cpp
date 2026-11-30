@@ -146,23 +146,20 @@ int main(int argc, char *argv[])
 
    // 1. Parse command-line options.
 
-   int ref_levels = 8; //10 for the element size to be 0.1mm  or have wider busbar and ε
-   int order = 2;
-   real_t alpha = 0.01; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
+   int ref_levels = 9; //10 for the element size to be 0.1mm  or have wider busbar and ε
+   int order = 1;
+   real_t alpha = 0.005; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
 
    // Backtracking line search (adaptive alpha_k)
    real_t armijo_c = 1e-4;   // sufficient decrease constant
    real_t bt_shrink = 0.5;   // alpha <- bt_shrink * alpha on a rejected step
-   real_t alpha_grow = 1.5;  // alpha <- alpha_grow * alpha after a step accepted with no backtracking
    int bt_max = 20;          // max backtracks per iteration
 
-   // real_t growth = 0;
-   real_t epsilon = 0.0006; //10mm - kind of large, smallest epsilon for ref_level 5 is 0.005 (6:0.0025, 7:0.0012)
+   real_t epsilon = 0.0003;
    int max_it = 1e3;
    real_t itol = 1e-6;
    real_t ntol = 1e-4;
    real_t J_L = 353; //photocurrent density [A/m^2]
-   real_t J_0 = 0.0029; //reverse bias density [A/m^2]
    real_t V_mp = 0.49; // operating voltage [V] - estimate from jv curve
    real_t t_tco = 200e-9; //thickness [m]
    real_t t_metal = 10e-6; //thickness [m]
@@ -170,10 +167,9 @@ int main(int argc, char *argv[])
    real_t sigma_metal = 6.3e7; //conductivity (silver) [S/m]
    // conductivity interpolation exponent, will have to decide.
    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
-   real_t p = 5; // shading penalization
+   real_t p = 3; // shading penalization
    real_t q = 3; // conductance penalization
-   real_t rho_init = 0.2; //Initial guess for metal density on the grid
-   real_t psi0 = inv_sigmoid(rho_init); // latent variable start value
+   real_t rho_init = 0.4; //Initial guess for metal density on the grid
    real_t cell_size = 0.156; // side length of a stnd square solar cell [m]
    real_t busbar_width = 0.001; //busbar length along the left edge of the cell [m]
 
@@ -191,8 +187,6 @@ int main(int argc, char *argv[])
                   "Armijo sufficient decrease constant.");
    args.AddOption(&bt_shrink, "-bt-shrink", "--backtrack-shrink",
                   "Step length shrink factor on a rejected step.");
-   args.AddOption(&alpha_grow, "-alpha-grow", "--alpha-grow",
-                  "Step length growth factor after an accepted step with no backtracking.");
    args.AddOption(&bt_max, "-bt-max", "--backtrack-max",
                   "Maximum number of backtracks per iteration.");
 
@@ -211,8 +205,6 @@ int main(int argc, char *argv[])
                   "Shading penalization p.");
    args.AddOption(&J_L, "-J_L", "--J_L",
                   "Photocurrent density [A/m^2] J_L.");
-   args.AddOption(&J_0, "-J_0", "--J_0",
-                  "Reverse bias density [A/m^2] J_0.");
    args.AddOption(&V_mp, "-V_mp", "--V_mp",
                   "Operating voltage [V]. V_mp");
    args.AddOption(&t_tco, "-t_tco", "--t_tco",
@@ -440,12 +432,13 @@ int main(int argc, char *argv[])
    // Storage for the Barzilai-Borwein step (previous iterate's psi, rho, gradient)
    ParGridFunction psi_prev(&control_fes), rho_prev(&control_fes), grad_prev(&control_fes);
    ParGridFunction diff_psi(&control_fes), diff_rho(&control_fes), diff_grad(&control_fes);
-   const real_t alpha_min = 1e-8, alpha_max = 1e3; // tune these
+   const real_t alpha_min = 1e-8; // tune
+   const real_t alpha_max = 1e3; // tune
 
    for (int k = 1; k <= max_it; k++)
    {
       // Save previous rho and gradient for adaptive alpha
-       rho_gf.ProjectCoefficient(rho);
+      rho_gf.ProjectCoefficient(rho);
 
       // alpha = alpha0 * std::pow((real_t) k, growth);
       if (myid == 0)
@@ -572,30 +565,15 @@ int main(int argc, char *argv[])
          n_bt++;
       }
       
-      // // Stopping test (unchanged) - alpha is now the step actually taken 
+      // // Step 6 - Stopping test (unchanged) - alpha is now the step actually taken 
       real_t norm_increment = zerogf.ComputeL1Error(succ_diff_rho);
       real_t norm_reduced_gradient = norm_increment / alpha;
       psi_old = psi;
 
-      // Current rho
-      rho_gf.ProjectCoefficient(rho);
-
-      // Other diagnostics (resistive/shading loss were already set by objective())
+      // Current rho & diagnostics (resistive/shading loss were already set by objective())
       rho_gf.ProjectCoefficient(rho);
       real_t coverage = vol_form(rho_gf) / domain_area;
       real_t max_grad = grad.Normlinf();
-      MPI_Allreduce(MPI_IN_PLACE, &max_grad, 1, MPITypeMap<real_t>::mpi_type,
-                    MPI_MAX, MPI_COMM_WORLD);
-
-      // Objective pieces (resistive/shading/max_grad are rank-local -> reduce)
-      resistive_loss = (*(VoltageSolver->GetLinearForm()))(V);   // = ∫ s V = ∫ sigma |grad V|^2
-      ParLinearForm shade_lf(&filter_fes);
-      shade_lf.AddDomainIntegrator(new DomainLFIntegrator(shade_cf));
-      shade_lf.Assemble();
-      shading_loss = shade_lf.Sum();
-      rho_gf.ProjectCoefficient(rho);
-      coverage = vol_form(rho_gf) / domain_area;
-      max_grad = grad.Normlinf();
 
       // Every rank must call these (keep them OUTSIDE the myid == 0 block)
       MPI_Allreduce(MPI_IN_PLACE, &resistive_loss, 1, MPITypeMap<real_t>::mpi_type,

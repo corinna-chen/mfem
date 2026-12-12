@@ -148,14 +148,14 @@ int main(int argc, char *argv[])
 
    int ref_levels = 9; //10 for the element size to be 0.1mm  or have wider busbar and ε
    int order = 1;
-   real_t alpha = 0.005; //could also do 0.01? for more agressive converge? should we remove bc of backtracking line search
+   real_t alpha = 0.01; //could also do 0.01? for more agressive converge
 
    // Backtracking line search (adaptive alpha_k)
    real_t armijo_c = 1e-4;   // sufficient decrease constant
    real_t bt_shrink = 0.5;   // alpha <- bt_shrink * alpha on a rejected step
    int bt_max = 20;          // max backtracks per iteration
 
-   real_t epsilon = 0.0003;
+   real_t epsilon = 0.006; //0.002 is around 0.4mm finger width
    int max_it = 1e3;
    real_t itol = 1e-6;
    real_t ntol = 1e-4;
@@ -168,8 +168,8 @@ int main(int argc, char *argv[])
    // conductivity interpolation exponent, will have to decide.
    // σ(ρ̃) = (TCO part) + ρ̃^q × (metal part). - need to decide on a p and q
    real_t p = 3; // shading penalization
-   real_t q = 3; // conductance penalization
-   real_t rho_init = 0.4; //Initial guess for metal density on the grid
+   real_t q = 1.5; // conductance penalization
+   real_t rho_init = 0.2; //Initial guess for metal density on the grid
    real_t cell_size = 0.156; // side length of a stnd square solar cell [m]
    real_t busbar_width = 0.001; //busbar length along the left edge of the cell [m]
 
@@ -576,10 +576,14 @@ int main(int argc, char *argv[])
       real_t max_grad = grad.Normlinf();
 
       // Every rank must call these (keep them OUTSIDE the myid == 0 block)
-      MPI_Allreduce(MPI_IN_PLACE, &resistive_loss, 1, MPITypeMap<real_t>::mpi_type,
-                    MPI_SUM, MPI_COMM_WORLD);
-      MPI_Allreduce(MPI_IN_PLACE, &shading_loss, 1, MPITypeMap<real_t>::mpi_type,
-                    MPI_SUM, MPI_COMM_WORLD);
+
+      //these two are redundant, they get added down below
+      // MPI_Allreduce(MPI_IN_PLACE, &resistive_loss, 1, MPITypeMap<real_t>::mpi_type,
+      //               MPI_SUM, MPI_COMM_WORLD);
+      // MPI_Allreduce(MPI_IN_PLACE, &shading_loss, 1, MPITypeMap<real_t>::mpi_type,
+      //               MPI_SUM, MPI_COMM_WORLD);
+
+
       MPI_Allreduce(MPI_IN_PLACE, &max_grad, 1, MPITypeMap<real_t>::mpi_type,
                     MPI_MAX, MPI_COMM_WORLD);
 
